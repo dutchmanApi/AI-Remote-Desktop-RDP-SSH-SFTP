@@ -4,6 +4,15 @@ All notable changes to the "AI Remote Desktop: RDP, SSH & SFTP" extension will b
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [0.3.2] - 2026-11-02
+
+- Disconnect the remote RDP session before stopping its local agent-rdp daemon process.
+
+## [0.3.1] - 2026-11-02
+
+- Restore direct RDP startup without opening an extra SSH connection to reset xRDP.
+- Reuse an existing desktop panel per server and clean up its RDP session and display stream on disconnect.
+
 ## [0.3.0] - 2026-11-01
 
 - Detect the local VS Code extension host OS and architecture at activation and select its matching RDP runtime.

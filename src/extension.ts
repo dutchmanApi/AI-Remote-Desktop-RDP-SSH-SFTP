@@ -51,6 +51,9 @@ const sftpConnections = new Map<string, Promise<{ client: Client; sftp: SFTPWrap
 
 /** Active agent-rdp sessions keyed by server id. */
 const rdpSessions = new Map<string, AgentRdpSession>();
+const rdpDaemonSessions = new Map<string, string>();
+const rdpPanels = new Map<string, vscode.WebviewPanel>();
+const rdpOpening = new Set<string>();
 
 // ─────────────────────────────────────────────────────────
 //  Activate
@@ -142,7 +145,15 @@ export function activate(context: vscode.ExtensionContext) {
 
         // Disconnect any live RDP session for this server
         const rdp = rdpSessions.get(node.profile.id);
-        if (rdp) { try { await rdp.disconnect(); } catch { /* ignore */ } rdpSessions.delete(node.profile.id); }
+        const panel = rdpPanels.get(node.profile.id);
+        if (panel) {
+            panel.dispose();
+        } else if (rdp) {
+            const daemonSession = rdpDaemonSessions.get(node.profile.id);
+            if (daemonSession) { await disconnectRdpSession(rdp, daemonSession); }
+            rdpSessions.delete(node.profile.id);
+            rdpDaemonSessions.delete(node.profile.id);
+        }
 
         treeProvider.refresh();
     });
@@ -217,34 +228,22 @@ export function activate(context: vscode.ExtensionContext) {
             creds.password = pw;
         }
 
-        let sshOptions: SshConnectionOptions;
-        try {
-            sshOptions = await getSshConnectionOptions(context, creds);
-            await vscode.window.withProgress(
-                {
-                    location: vscode.ProgressLocation.Notification,
-                    title: `Preparing xRDP session on ${creds.host}…`,
-                    cancellable: false
-                },
-                () => resetXrdpSession(sshOptions, creds.username)
-            );
-        } catch (err: any) {
-            vscode.window.showErrorMessage(`Failed to prepare xRDP session: ${err.message}`);
+        const activePanel = rdpPanels.get(creds.id);
+        if (activePanel) {
+            activePanel.reveal(vscode.ViewColumn.One);
             return;
         }
-
-        // Disconnect any previous session for this profile so we get a fresh one
-        const existing = rdpSessions.get(creds.id);
-        if (existing) {
-            try { await existing.disconnect(); } catch { /* ignore */ }
-            rdpSessions.delete(creds.id);
+        if (rdpOpening.has(creds.id)) {
+            return;
         }
+        rdpOpening.add(creds.id);
 
         // agent-rdp keeps its daemon alive after a panel closes. Its stream
         // port is fixed when that daemon starts, so it must stay stable for
         // this profile across panel reopen and VS Code reloads.
         const streamIdentity = crypto.createHash('sha256').update(creds.id).digest('hex');
         const streamPort = STREAM_PORT_BASE + (parseInt(streamIdentity.slice(0, 8), 16) % STREAM_PORT_RANGE);
+        const daemonSession = `vscode-${streamIdentity}-${streamPort}`;
 
         // Create the webview panel first (shows "Connecting…" immediately)
         const panel = vscode.window.createWebviewPanel(
@@ -257,6 +256,12 @@ export function activate(context: vscode.ExtensionContext) {
                 localResourceRoots: []
             }
         );
+        rdpPanels.set(creds.id, panel);
+        let panelDisposed = false;
+        panel.onDidDispose(() => {
+            panelDisposed = true;
+            if (rdpPanels.get(creds.id) === panel) { rdpPanels.delete(creds.id); }
+        });
 
         panel.webview.html = getWebviewHtml(streamPort, creds);
 
@@ -265,10 +270,12 @@ export function activate(context: vscode.ExtensionContext) {
         let rdp: AgentRdpSession;
         try {
             const mod = await import('agent-rdp');
+            if (panelDisposed) {
+                rdpOpening.delete(creds.id);
+                return;
+            }
             rdp = new mod.RdpSession({
-                // Include the port in the daemon identity so a daemon created
-                // with the old per-panel port cannot be silently reused.
-                session: `vscode-${streamIdentity}-${streamPort}`,
+                session: daemonSession,
                 streamPort,
                 timeout: 30000
             });
@@ -279,26 +286,44 @@ export function activate(context: vscode.ExtensionContext) {
                 request.type === 'connect' ? { ...request, stream_port: streamPort } : request
             );
         } catch (err: any) {
-            vscode.window.showErrorMessage(`agent-rdp failed to load: ${err.message}`);
+            rdpOpening.delete(creds.id);
+            if (rdpPanels.get(creds.id) === panel) { rdpPanels.delete(creds.id); }
+            if (!panelDisposed) {
+                vscode.window.showErrorMessage(`agent-rdp failed to load: ${err.message}`);
+            }
             panel.dispose();
             return;
         }
 
         rdpSessions.set(creds.id, rdp);
+        rdpDaemonSessions.set(creds.id, daemonSession);
         let sessionReady = false;
+        let connectPromise: Promise<void> | undefined;
+        let disconnectPromise: Promise<void> | undefined;
+
+        const disconnectSession = (): Promise<void> => {
+            sessionReady = false;
+            if (rdpSessions.get(creds.id) === rdp) { rdpSessions.delete(creds.id); }
+            if (rdpDaemonSessions.get(creds.id) === daemonSession) { rdpDaemonSessions.delete(creds.id); }
+            if (rdpPanels.get(creds.id) === panel) { rdpPanels.delete(creds.id); }
+            if (!disconnectPromise) {
+                disconnectPromise = (async () => {
+                    if (connectPromise) { await connectPromise.catch(() => undefined); }
+                    await disconnectRdpSession(rdp, daemonSession);
+                })();
+            }
+            return disconnectPromise;
+        };
 
         // Notify webview when panel is closed → disconnect daemon
-        panel.onDidDispose(async () => {
-            sessionReady = false;
-            const session = rdpSessions.get(creds.id);
-            if (session) {
-                try { await session.disconnect(); } catch { /* ignore */ }
-                rdpSessions.delete(creds.id);
-            }
+        panel.onDidDispose(() => {
+            void disconnectSession().catch(err => {
+                console.error('[cloud-rdp] failed to disconnect closed RDP panel:', err);
+            });
         });
 
         // Connect in background; send status messages to webview
-        (async () => {
+        connectPromise = (async () => {
             try {
                 panel.webview.postMessage({ type: 'status', text: `Connecting to ${creds.host}:3389…`, state: 'connecting' });
 
@@ -311,6 +336,7 @@ export function activate(context: vscode.ExtensionContext) {
                     height: 800
                 });
 
+                if (panelDisposed) { return; }
                 sessionReady = true;
                 panel.webview.postMessage({ type: 'status', text: 'RDP connected; starting display stream…', state: 'connecting' });
                 panel.webview.postMessage({ type: 'stream', url: `ws://127.0.0.1:${streamPort}` });
@@ -318,9 +344,13 @@ export function activate(context: vscode.ExtensionContext) {
             } catch (err: any) {
                 sessionReady = false;
                 const msg = err?.message ?? String(err);
-                panel.webview.postMessage({ type: 'status', text: `Error: ${msg}`, state: 'error' });
-                vscode.window.showErrorMessage(`RDP connection failed: ${msg}`);
-                rdpSessions.delete(creds.id);
+                if (!panelDisposed) {
+                    panel.webview.postMessage({ type: 'status', text: `Error: ${msg}`, state: 'error' });
+                    vscode.window.showErrorMessage(`RDP connection failed: ${msg}`);
+                    panel.dispose();
+                }
+            } finally {
+                rdpOpening.delete(creds.id);
             }
         })();
 
@@ -361,9 +391,7 @@ export function activate(context: vscode.ExtensionContext) {
                         await session.keyboard.press({ keys: 'ctrl+alt+delete' });
                         break;
                     case 'disconnect':
-                        sessionReady = false;
-                        await session.disconnect();
-                        rdpSessions.delete(creds.id);
+                        await disconnectSession();
                         panel.webview.postMessage({ type: 'status', text: 'Disconnected', state: 'disconnected' });
                         break;
                     case 'screenshot': {
@@ -818,6 +846,11 @@ function getWebviewHtml(streamPort: number, creds: ServerCredentials): string {
       case 'status':
         setStatus(msg.text, msg.state);
         if (msg.state === 'error') { showOverlay(msg.text, true); }
+        if (msg.state === 'disconnected') {
+          if (ws) { ws.close(); ws = null; }
+          clearTimeout(screenshotRetryTimer);
+          clearTimeout(frameTimeout);
+        }
         break;
       case 'stream':
         setStatus('RDP connected; opening display stream…', 'connecting');
@@ -922,11 +955,10 @@ async function resetXrdpSession(options: SshConnectionOptions, username: string)
     const shellUsername = username.replace(/'/g, "'\\''");
     const command = [
         `pkill -HUP -u '${shellUsername}' xfce4-session 2>/dev/null || true`,
-        'sleep 1',
         `pkill -15 -u '${shellUsername}' Xorg 2>/dev/null || true`,
-        'sleep 1',
+        `for attempt in 1 2 3 4 5; do pgrep -u '${shellUsername}' -x Xorg >/dev/null 2>&1 || break; sleep 0.1; done`,
         `pkill -9 -u '${shellUsername}' Xorg 2>/dev/null || true`,
-        'sleep 2',
+        `for attempt in 1 2 3 4 5; do pgrep -u '${shellUsername}' -x Xorg >/dev/null 2>&1 || break; sleep 0.1; done`,
         'echo DONE'
     ].join(' && ');
 
@@ -946,6 +978,78 @@ async function resetXrdpSession(options: SshConnectionOptions, username: string)
     } finally {
         client.end();
     }
+}
+
+async function disconnectRdpSession(rdp: AgentRdpSession, daemonSession: string): Promise<void> {
+    const failures: unknown[] = [];
+
+    try { await rdp.disconnect(); }
+    catch (err) { failures.push(err); }
+
+    try { await stopLocalRdpDaemon(daemonSession); }
+    catch (err) { failures.push(err); }
+
+    if (failures.length === 1) { throw failures[0]; }
+    if (failures.length > 1) {
+        throw new AggregateError(failures, 'Failed to disconnect the remote RDP session and stop its local daemon.');
+    }
+}
+
+async function stopLocalRdpDaemon(daemonSession: string): Promise<void> {
+    const tempDirectory = process.platform === 'win32'
+        ? process.env.TEMP || process.env.TMP || 'C:\\Windows\\Temp'
+        : '/tmp';
+    const pidFile = path.join(tempDirectory, 'agent-rdp', daemonSession, 'pid');
+    let pidText: string;
+    try { pidText = readFileSync(pidFile, 'utf8').trim(); }
+    catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') { return; }
+        throw err;
+    }
+
+    if (!/^\d+$/.test(pidText)) {
+        throw new Error(`Invalid agent-rdp daemon PID in ${pidFile}.`);
+    }
+    const pid = Number(pidText);
+    if (!Number.isSafeInteger(pid) || pid <= 1) {
+        throw new Error(`Invalid agent-rdp daemon PID in ${pidFile}.`);
+    }
+
+    if (!isProcessRunning(pid)) { return; }
+    try { process.kill(pid, 'SIGTERM'); }
+    catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') { return; }
+        throw err;
+    }
+
+    if (await waitForProcessExit(pid, 2000)) { return; }
+    if (process.platform !== 'win32') {
+        try { process.kill(pid, 'SIGKILL'); }
+        catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ESRCH') { throw err; }
+        }
+        if (await waitForProcessExit(pid, 2000)) { return; }
+    }
+    throw new Error(`The local agent-rdp daemon process ${pid} did not exit.`);
+}
+
+function isProcessRunning(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') { return false; }
+        throw err;
+    }
+}
+
+async function waitForProcessExit(pid: number, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (!isProcessRunning(pid)) { return true; }
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return !isProcessRunning(pid);
 }
 
 function checkPortOpen(host: string, port: number): Promise<boolean> {
@@ -1160,8 +1264,14 @@ export async function deactivate() {
     for (const conn of sftpPool.values()) { conn.client.end(); }
     sftpPool.clear();
 
-    for (const rdp of rdpSessions.values()) {
-        try { await rdp.disconnect(); } catch { /* ignore */ }
+    for (const [serverId, rdp] of rdpSessions) {
+        const daemonSession = rdpDaemonSessions.get(serverId);
+        if (daemonSession) {
+            try { await disconnectRdpSession(rdp, daemonSession); }
+            catch (err) { console.error('[cloud-rdp] failed to stop RDP session during deactivation:', err); }
+        }
     }
     rdpSessions.clear();
+    rdpDaemonSessions.clear();
+    rdpPanels.clear();
 }

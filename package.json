@@ -2,7 +2,7 @@
   "name": "ai-remote-desktop-rdp-ssh-sftp",
   "displayName": "AI Remote Desktop: RDP, SSH & SFTP",
   "description": "Embedded RDP, SSH terminal, and SFTP for cloud VMs. Powered by agent-rdp, an RDP engine designed for AI agents.",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "publisher": "Sarifkhan",
   "license": "SEE LICENSE IN LICENSE",
   "categories": [

@@ -36,9 +36,9 @@ code .
 
 4. Press **F5** (or choose **Run Extension** from the Run and Debug view). VS Code opens an **Extension Development Host** window with the extension loaded.
 5. In that window, select the **Cloud RDP Manager** icon in the Activity Bar.
-6. Select **+** and enter a friendly name, remote host/IP, SSH/RDP username, and the Linux/RDP password. The password is stored using VS Code SecretStorage.
+6. Select **+** and enter a friendly name, remote host/IP, and SSH/RDP username. You can save the Linux/RDP password in VS Code SecretStorage or leave it blank if you plan to use an SSH private key for SSH/SFTP.
 7. Select the server's desktop action to open **Embedded RDP Desktop**. Accept the password prompt if shown.
-8. For SSH/SFTP, expand the server in the view or choose **Open SSH Terminal** from its context menu.
+8. For SSH/SFTP, expand the server in the view or choose **Open SSH Terminal** from its context menu. On first use, choose the saved password or select a private key file when prompted. SSH keys do not authenticate the embedded RDP desktop; it requires the Linux/RDP password.
 
 The checked-in VS Code launch configuration compiles the extension before launching the development host. `npm run compile` can also be run manually after code changes.
 
